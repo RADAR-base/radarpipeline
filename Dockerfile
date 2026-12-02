@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
 
-FROM openjdk:slim
+# PySpark 4 needs Python 3.11+ and a Java 17 or 21 runtime.
+FROM python:3.13-slim
 
-COPY --from=python:3.9 / /
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openjdk-21-jre-headless git \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --upgrade pip
 

@@ -1,5 +1,5 @@
 import paramiko
-from paramiko import AgentKey, RSAKey, DSSKey
+from paramiko import PKey
 from paramiko import SSHException, AuthenticationException
 
 from typing import Any, Dict, List, Optional, Union
@@ -167,28 +167,25 @@ class SftpConnector():
         if password is None:
             # Use Private Key.
             if not private_key:
-                # Try to use default key.
-                if os.path.exists(os.path.expanduser('~/.ssh/id_rsa')):
-                    private_key = '~/.ssh/id_rsa'
-                elif os.path.exists(os.path.expanduser('~/.ssh/id_dsa')):
-                    private_key = '~/.ssh/id_dsa'
+                # Try to use a default key, most modern type first.
+                for default_key in ('~/.ssh/id_ed25519', '~/.ssh/id_ecdsa',
+                                    '~/.ssh/id_rsa'):
+                    if os.path.exists(os.path.expanduser(default_key)):
+                        private_key = default_key
+                        break
                 else:
                     raise CredentialException("No password or key specified.")
 
-            if isinstance(private_key, (AgentKey, RSAKey)):
-                # use the paramiko agent or rsa key
+            if isinstance(private_key, PKey):
+                # already a paramiko key (e.g. an AgentKey or RSAKey)
                 self._tconnect['pkey'] = private_key
             else:
-                # isn't a paramiko AgentKey or RSAKey, try to build a
-                # key from what we assume is a path to a key
+                # treat it as a path to a key file; PKey.from_path detects the
+                # key type (RSA, ECDSA or Ed25519). DSA keys are no longer
+                # supported by paramiko>=4.
                 private_key_file = os.path.expanduser(private_key)
-                try:  # try rsa
-                    self._tconnect['pkey'] = RSAKey.from_private_key_file(
-                        private_key_file, private_key_pass)
-                except paramiko.SSHException:   # if it fails, try dss
-                    # pylint:disable=r0204
-                    self._tconnect['pkey'] = DSSKey.from_private_key_file(
-                        private_key_file, private_key_pass)
+                self._tconnect['pkey'] = PKey.from_path(
+                    private_key_file, private_key_pass)
 
     def _sftp_connect(self):
         """Establish the SFTP connection."""

@@ -316,9 +316,9 @@ class TestIntegration(unittest.TestCase):
             os.path.join(expected_output_path,
                          "tabularize_features_android_phone_battery_level.csv"))
         expected_df['value.time'] = pd.to_datetime(
-            expected_df['value.time']).astype("datetime64[us]")
+            expected_df['value.time']).astype("datetime64[ns]")
         expected_df['value.timeReceived'] = pd.to_datetime(
-            expected_df['value.timeReceived']).astype("datetime64[us]")
+            expected_df['value.timeReceived']).astype("datetime64[ns]")
         assert_frame_equal(expected_df.sort_values(['key.userId', 'value.time'])
                            .reset_index(drop=True),
                            actual_df.sort_values(['key.userId', 'value.time'])
