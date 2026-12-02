@@ -8,7 +8,11 @@ import sys
 import os
 
 from copy import deepcopy
-from radarpipeline.io.downloader import SftpDataReader
+import threading
+import time
+from unittest import mock
+from paramiko import AuthenticationException
+from radarpipeline.io.downloader import SftpDataReader, SftpDownloadError
 from dhp.test import tempfile_containing
 import shutil
 from tempfile import mkdtemp
@@ -59,7 +63,7 @@ def conn(sftpsrv):
             "sftp_target_path": TEST_PATH_DIR}
 
 
-@pytest.yield_fixture(scope="session")
+@pytest.fixture(scope="session")
 def sftpclient(sftpserver):
     transport = Transport((sftpserver.host, sftpserver.port))
     transport.connect(username="a", password="b")
@@ -150,3 +154,173 @@ class TestDownloader(unittest.TestCase):
         # if self.target_path exists, remove it
         if os.path.exists(self.target_path):
             shutil.rmtree(self.target_path)
+
+
+FIXED_MTIME = 1_600_000_000
+UID_A = '5c0e2ec7-6f85-4041-9669-7145075d1754'
+UID_B = '2a02e53a-951e-4fd0-b47f-195a87096bd0'
+# battery level and step count folders of both participants, 3 files each
+EXPECTED_FILE_COUNT = 12
+
+
+class TestDownloaderReliability(unittest.TestCase):
+
+    @pytest.fixture(autouse=True)
+    def prepare_fixture(self, sftpserver):
+        self.sftpserver = sftpserver
+
+    def setUp(self):
+        self.variables = ['android_phone_battery_level', 'android_phone_step_count']
+        self.config_dict = conn(self.sftpserver)
+        self.target_path = TEST_PATH_DIR
+        # The test server reports the current time as every file's modification
+        # time; pin it so that unchanged files look unchanged between runs.
+        patcher = mock.patch("pytest_sftpserver.sftp.interface.calendar.timegm",
+                             return_value=FIXED_MTIME)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        if os.path.exists(self.target_path):
+            shutil.rmtree(self.target_path)
+
+    def _reader(self, **settings):
+        config = dict(self.config_dict, **{key: str(value)
+                                           for key, value in settings.items()})
+        reader = SftpDataReader(config, self.variables)
+        reader.retry_delay = 0
+        return reader
+
+    def _local_path(self, uid, variable, filename):
+        return os.path.join(self.target_path, uid, variable, filename)
+
+    def _local_files(self):
+        return sorted(os.path.relpath(os.path.join(root, name), self.target_path)
+                      for root, _, names in os.walk(self.target_path)
+                      for name in names)
+
+    def _fail_fetch_for(self, uid, errors):
+        """Patch _fetch_data to raise the given errors, one per call, for uid."""
+        original = SftpDataReader._fetch_data
+        calls = []
+
+        def fetch(reader, root_path, source_path, variables, fetch_uid):
+            if fetch_uid == uid:
+                calls.append(fetch_uid)
+                if errors:
+                    raise errors.pop(0)
+            return original(reader, root_path, source_path, variables, fetch_uid)
+        return mock.patch.object(SftpDataReader, "_fetch_data", fetch), calls
+
+    def test_downloads_files_without_leftovers(self):
+        with self.sftpserver.serve_content(CONTENT_OBJ):
+            totals = self._reader().read_sftp_data()
+        self.assertEqual(totals, {"downloaded": EXPECTED_FILE_COUNT, "skipped": 0})
+        files = self._local_files()
+        self.assertEqual(len(files), EXPECTED_FILE_COUNT)
+        self.assertFalse([f for f in files if f.endswith(".part")])
+        with open(self._local_path(UID_A, 'android_phone_step_count',
+                                   '20181025_1200.csv.gz'), 'rb') as file:
+            self.assertEqual(file.read(), b"Mock CSV")
+
+    def test_second_run_skips_up_to_date_files(self):
+        with self.sftpserver.serve_content(CONTENT_OBJ):
+            self._reader().read_sftp_data()
+            totals = self._reader().read_sftp_data()
+        self.assertEqual(totals, {"downloaded": 0, "skipped": EXPECTED_FILE_COUNT})
+
+    def test_resumes_missing_and_truncated_files(self):
+        missing = self._local_path(UID_A, 'android_phone_step_count',
+                                   '20181025_1200.csv.gz')
+        truncated = self._local_path(UID_B, 'android_phone_battery_level',
+                                     '20181123_1500.csv.gz')
+        with self.sftpserver.serve_content(CONTENT_OBJ):
+            self._reader().read_sftp_data()
+            os.remove(missing)
+            with open(truncated, 'wb') as file:
+                file.write(b"Mock")
+            totals = self._reader().read_sftp_data()
+        self.assertEqual(totals, {"downloaded": 2,
+                                  "skipped": EXPECTED_FILE_COUNT - 2})
+        for path in (missing, truncated):
+            with open(path, 'rb') as file:
+                self.assertEqual(file.read(), b"Mock CSV")
+
+    def test_interrupted_file_download_leaves_no_partial_file(self):
+        broken_file = f"{UID_A}/android_phone_step_count/20181025_1200.csv.gz"
+        real_get = SFTPClient.get
+
+        def get(client, remotepath, localpath, *args, **kwargs):
+            if remotepath.endswith(broken_file):
+                with open(localpath, 'wb') as file:
+                    file.write(b"Mock")
+                raise EOFError("connection dropped")
+            return real_get(client, remotepath, localpath, *args, **kwargs)
+
+        with self.sftpserver.serve_content(CONTENT_OBJ), \
+                mock.patch.object(SFTPClient, "get", get):
+            with self.assertRaises(SftpDownloadError):
+                self._reader(sftp_max_retries=0).read_sftp_data()
+        self.assertFalse(os.path.exists(self._local_path(
+            UID_A, 'android_phone_step_count', '20181025_1200.csv.gz')))
+        self.assertFalse([f for f in self._local_files() if f.endswith(".part")])
+
+    def test_connection_error_is_retried(self):
+        patcher, calls = self._fail_fetch_for(UID_A, [EOFError("dropped")])
+        with self.sftpserver.serve_content(CONTENT_OBJ), patcher:
+            totals = self._reader(sftp_max_retries=2).read_sftp_data()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(totals["downloaded"], EXPECTED_FILE_COUNT)
+
+    def test_failed_participant_is_reported_and_others_downloaded(self):
+        patcher, calls = self._fail_fetch_for(
+            UID_A, [EOFError("dropped") for _ in range(3)])
+        with self.sftpserver.serve_content(CONTENT_OBJ), patcher:
+            with self.assertRaises(SftpDownloadError) as context:
+                self._reader(sftp_max_retries=2).read_sftp_data()
+        self.assertEqual(list(context.exception.failures), [UID_A])
+        self.assertIn(UID_A, str(context.exception))
+        self.assertEqual(len(calls), 3)
+        for variable in self.variables:
+            self.assertTrue(os.path.isdir(
+                os.path.join(self.target_path, UID_B, variable)))
+
+    def test_authentication_error_is_not_retried(self):
+        patcher, calls = self._fail_fetch_for(
+            UID_A, [AuthenticationException("bad key")])
+        with self.sftpserver.serve_content(CONTENT_OBJ), patcher:
+            with self.assertRaises(SftpDownloadError):
+                self._reader(sftp_max_retries=3).read_sftp_data()
+        self.assertEqual(len(calls), 1)
+
+    def test_connections_are_capped(self):
+        original = SftpDataReader._fetch_data
+        lock = threading.Lock()
+        active = [0]
+        peak = [0]
+
+        def fetch(*args):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            try:
+                time.sleep(0.2)
+                return original(*args)
+            finally:
+                with lock:
+                    active[0] -= 1
+
+        with self.sftpserver.serve_content(CONTENT_OBJ), \
+                mock.patch.object(SftpDataReader, "_fetch_data", fetch):
+            reader = self._reader(sftp_max_connections=1)
+            reader.read_sftp_data()
+        self.assertEqual(reader.max_connections, 1)
+        self.assertEqual(peak[0], 1)
+
+    def test_invalid_settings_are_rejected(self):
+        for settings in ({"sftp_max_connections": "many"},
+                         {"sftp_max_connections": 0},
+                         {"sftp_max_retries": -1}):
+            with self.subTest(settings=settings):
+                with self.assertRaises(ValueError):
+                    self._reader(**settings)

@@ -26,6 +26,14 @@ class TestSparkDefaultConfig(unittest.TestCase):
         spark_config_output = self.default_spark_config
         self.assertDictEqual(self.default_spark_config, spark_config_output)
 
+    def test_ansi_mode_disabled_by_default(self):
+        # Spark 4 enables ANSI mode by default; the pipeline keeps the Spark 3
+        # behaviour so a malformed value becomes NULL instead of failing the job.
+        self.assertEqual(self.spark.conf.get("spark.sql.ansi.enabled"), "false")
+        df = self.spark.sql(
+            "SELECT CAST('not-a-time' AS TIMESTAMP) AS t")
+        self.assertIsNone(df.collect()[0]["t"])
+
     @classmethod
     def tearDownClass(cls):
         cls.spark_engine.close_spark_session()

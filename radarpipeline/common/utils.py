@@ -14,7 +14,7 @@ import posixpath
 
 from radarpipeline.common import constants
 import pyspark.sql.functions as f
-from pyspark.sql.types import TimestampType
+from pyspark.sql.types import TimestampNTZType, TimestampType
 
 
 def read_yaml(yaml_file_path: str) -> Dict[str, Any]:
@@ -297,6 +297,26 @@ def preprocess_time_data(data):
             data.withColumn(col, f.from_unixtime(
                 f.unix_timestamp(f"`{col}`")))
     return data
+
+
+def spark_to_pandas(data: ps.DataFrame):
+    """
+    Convert a Spark DataFrame to pandas, giving timestamps as UTC times.
+
+    Timestamp columns are first cast to timestamps without a timezone, which
+    turns them into wall-clock times in the session timezone (UTC). Without
+    this, the non-Arrow conversion that Spark falls back to builds timestamps in
+    the machine's local timezone and gets the repeated hour wrong when clocks
+    go back, while the Arrow conversion gives UTC times.
+    """
+    timestamp_cols = {
+        field.name: data[f"`{field.name}`"].cast(TimestampNTZType())
+        for field in data.schema.fields
+        if isinstance(field.dataType, TimestampType)
+    }
+    if timestamp_cols:
+        data = data.withColumns(timestamp_cols)
+    return data.toPandas()
 
 
 def convert_str_to_time(time):

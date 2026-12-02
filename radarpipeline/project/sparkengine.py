@@ -1,9 +1,11 @@
 import pyspark.sql as ps
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql.types import StructField, StructType
-from pyspark.sql.utils import IllegalArgumentException
+from pyspark.errors import IllegalArgumentException
 from typing import Any, Dict, List, Optional, Union
 import logging
+import os
+import sys
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +24,12 @@ class SparkEngine():
                                 'spark.memory.offHeap.enabled': True,
                                 'spark.memory.offHeap.size': '20g',
                                 'spark.driver.maxResultSize': '0',
-                                'spark.log.level': "OFF"}
+                                'spark.log.level': "OFF",
+                                # Spark 4 turns ANSI mode on by default, which makes
+                                # a malformed value (e.g. a bad timestamp in a CSV)
+                                # fail the whole job instead of becoming NULL.
+                                # Keep the Spark 3 behaviour unless overridden.
+                                'spark.sql.ansi.enabled': False}
         self.spark_config = default_spark_config
         if spark_config is not None:
             self.spark_config.update(spark_config)
@@ -68,6 +75,10 @@ class SparkEngine():
             # settings; plain "local" keeps its historical meaning of all cores.
             if master == "local":
                 master = "local[*]"
+            # Python workers start with PYSPARK_PYTHON, or a bare `python3` when it
+            # is unset, which can be a different Python version from the driver's
+            # and makes PySpark refuse to run. Locally, use the driver's own.
+            os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
             self.spark = (
                 SparkSession.builder.master(master).appName("radarpipeline")
                 .config('spark.executor.instances',
@@ -104,8 +115,11 @@ class SparkEngine():
         self.spark.conf.set("spark.sql.execution.arrow.pyspark.fallback.enabled",
                             "true")
         self.spark.conf.set("spark.sql.session.timeZone", "UTC")
+        self.spark.conf.set(
+            "spark.sql.ansi.enabled",
+            str(self.spark_config['spark.sql.ansi.enabled']).lower())
         # For further reading:
-        # https://spark.apache.org/docs/3.0.1/sql-pyspark-pandas-with-arrow.html
+        # https://spark.apache.org/docs/latest/api/python/tutorial/sql/arrow_pandas.html
         logger.info("Spark Session created")
         return self.spark
 

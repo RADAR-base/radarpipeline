@@ -62,10 +62,12 @@ Checkout the development branch:
   $ git checkout dev
   ```
 
+radarpipeline needs Python 3.11 to 3.14 and Java 17 or 21 (required by PySpark 4).
+
 Create a [Conda environment](https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html) and activate it.
 
     ```bash
-    conda create -n radarpipeline python=3.10
+    conda create -n radarpipeline python=3.13
     conda activate radarpipeline
     ```
 

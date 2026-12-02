@@ -19,7 +19,7 @@ Project contains metadata for the pipeline such as the name and description of t
 * **config** - For different data types, we use different config. 
     * *local* - For `local` data type, config only contains `source_path` which is the path to the local data file
     * *mock* - For `mock` data type, config contains `source_path` as `mockdata/mockdata`
-    * *sftp* - For `sftp` data type, config needs `sftp_host` (location of the host), `sftp_source_path` (source path where the data is stored), `sftp_username` (sftp username), `sftp_password` (sftp password if applicable), `sftp_private_key` (sftp private key location) and `sftp_target_path` (Target path where sftp data should be stored). 
+    * *sftp* - For `sftp` data type, config needs `sftp_host` (location of the host), `sftp_source_path` (source path where the data is stored), `sftp_username` (sftp username), `sftp_password` (sftp password if applicable), `sftp_private_key` (sftp private key location) and `sftp_target_path` (Target path where sftp data should be stored). Optionally, `sftp_max_connections` sets how many participants are downloaded at once, each over its own connection (default 4; keep it below the server's limit on simultaneous logins), and `sftp_max_retries` sets how many times a participant is retried after a connection error (default 3). Files already in `sftp_target_path` with the same size and modification time as on the server are not downloaded again, so running the pipeline again resumes an interrupted download. If some participants still cannot be downloaded, the run stops with an error naming them. 
 
 * **data_format** - Data format if the input files. We currently support `csv` and `csv.gz`. We are working on adding additional data formats in the near future.
 
@@ -86,6 +86,8 @@ input:
         # sftp_username:
         # sftp_private_key:
         # sftp_target_path:
+        # sftp_max_connections: 4
+        # sftp_max_retries: 3
         # In case of s3, use the following format
         #       aws_access_key_id:
         #       aws_secret_access_key:

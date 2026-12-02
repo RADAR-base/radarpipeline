@@ -12,6 +12,8 @@ input:
         # sftp_username:
         # sftp_private_key:
         # sftp_target_path:
+        # sftp_max_connections: 4 # optional, participants downloaded at once
+        # sftp_max_retries: 3 # optional, retries after a connection error
         ## In case of s3, use the following format
         # aws_access_key_id:
         # aws_secret_access_key:
