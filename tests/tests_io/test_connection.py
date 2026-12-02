@@ -45,7 +45,7 @@ def conn(sftpsrv):
             'sftp_password': 'pw', 'sftp_source_path': '/home/test'}
 
 
-@pytest.yield_fixture(scope="session")
+@pytest.fixture(scope="session")
 def sftpclient(sftpserver):
     transport = Transport((sftpserver.host, sftpserver.port))
     transport.connect(username="a", password="b")

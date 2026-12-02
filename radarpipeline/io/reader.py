@@ -11,7 +11,7 @@ import concurrent.futures
 import pyspark.sql as ps
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql.types import StructField, StructType
-from pyspark.sql.utils import IllegalArgumentException
+from pyspark.errors import IllegalArgumentException
 
 from radarpipeline.common import constants
 from radarpipeline.datalib import RadarData, RadarUserData, RadarVariableData

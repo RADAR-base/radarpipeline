@@ -1,5 +1,5 @@
 import paramiko
-from paramiko import AgentKey, RSAKey, DSSKey
+from paramiko import PKey
 from paramiko import SSHException, AuthenticationException
 
 from typing import Any, Dict, List, Optional, Union
@@ -14,6 +14,9 @@ from stat import S_IMODE, S_ISDIR, S_ISREG
 import warnings
 
 logger = logging.getLogger(__name__)
+
+# Seconds between SSH keepalive packets.
+KEEPALIVE_INTERVAL = 30
 
 
 class WTCallbacks(object):
@@ -153,42 +156,46 @@ class SftpConnector():
                           'pkey': None}
         self._sftp_live = False
         self._transport = None
-        self._transport = paramiko.Transport((host, port))
-        self._transport.banner_timeout = 200
-        self._transport.auth_timeout = 200
-        self._transport.use_compression(False)
-        private_key_pass = None
-        self._set_authentication(password, private_key, private_key_pass)
-        self._transport.connect(**self._tconnect)
-        self._sftp_connect()
+        self._transport = paramiko.Transport((host, int(port)))
+        try:
+            self._transport.banner_timeout = 200
+            self._transport.auth_timeout = 200
+            self._transport.use_compression(False)
+            # Keepalives stop firewalls and NAT from dropping a connection that
+            # is idle while a large listing or download is in progress.
+            self._transport.set_keepalive(KEEPALIVE_INTERVAL)
+            private_key_pass = None
+            self._set_authentication(password, private_key, private_key_pass)
+            self._transport.connect(**self._tconnect)
+            self._sftp_connect()
+        except BaseException:
+            self.close()
+            raise
 
     def _set_authentication(self, password, private_key, private_key_pass):
         '''Authenticate the transport. prefer password if given'''
         if password is None:
             # Use Private Key.
             if not private_key:
-                # Try to use default key.
-                if os.path.exists(os.path.expanduser('~/.ssh/id_rsa')):
-                    private_key = '~/.ssh/id_rsa'
-                elif os.path.exists(os.path.expanduser('~/.ssh/id_dsa')):
-                    private_key = '~/.ssh/id_dsa'
+                # Try to use a default key, most modern type first.
+                for default_key in ('~/.ssh/id_ed25519', '~/.ssh/id_ecdsa',
+                                    '~/.ssh/id_rsa'):
+                    if os.path.exists(os.path.expanduser(default_key)):
+                        private_key = default_key
+                        break
                 else:
                     raise CredentialException("No password or key specified.")
 
-            if isinstance(private_key, (AgentKey, RSAKey)):
-                # use the paramiko agent or rsa key
+            if isinstance(private_key, PKey):
+                # already a paramiko key (e.g. an AgentKey or RSAKey)
                 self._tconnect['pkey'] = private_key
             else:
-                # isn't a paramiko AgentKey or RSAKey, try to build a
-                # key from what we assume is a path to a key
+                # treat it as a path to a key file; PKey.from_path detects the
+                # key type (RSA, ECDSA or Ed25519). DSA keys are no longer
+                # supported by paramiko>=4.
                 private_key_file = os.path.expanduser(private_key)
-                try:  # try rsa
-                    self._tconnect['pkey'] = RSAKey.from_private_key_file(
-                        private_key_file, private_key_pass)
-                except paramiko.SSHException:   # if it fails, try dss
-                    # pylint:disable=r0204
-                    self._tconnect['pkey'] = DSSKey.from_private_key_file(
-                        private_key_file, private_key_pass)
+                self._tconnect['pkey'] = PKey.from_path(
+                    private_key_file, private_key_pass)
 
     def _sftp_connect(self):
         """Establish the SFTP connection."""
@@ -249,6 +256,20 @@ class SftpConnector():
         self._sftp_connect()
         return sorted(self._sftp.listdir(remotepath))
 
+    def listdir_attr(self, remotepath='.'):
+        """return the entries of a remote directory with their attributes
+        (size, modification time, type), sorted by filename. This needs a single
+        round trip, unlike calling stat on every entry.
+
+        :param str remotepath: path to list on the server
+
+        :returns: (list of paramiko.SFTPAttributes) directory entries, sorted
+
+        """
+        self._sftp_connect()
+        return sorted(self._sftp.listdir_attr(remotepath),
+                      key=lambda attr: attr.filename)
+
     def isfile(self, remotepath):
         """return true if remotepath is a file
 
@@ -265,8 +286,12 @@ class SftpConnector():
         return result
 
     def get(self, remotepath, localpath=None, callback=None,
-            preserve_mtime=False):
+            preserve_mtime=False, remote_attrs=None):
         """Copies a file between the remote host and the local host.
+
+        The file is first written to a hidden temporary file next to localpath
+        and only renamed to localpath once complete, so an interrupted transfer
+        never leaves a truncated file behind.
 
         :param str remotepath: the remote path and filename, source
         :param str localpath:
@@ -279,6 +304,9 @@ class SftpConnector():
             *Default: False* - make the modification time(st_mtime) on the
             local file match the time on the remote. (st_atime can differ
             because stat'ing the localfile can/does update it's st_atime)
+        :param paramiko.SFTPAttributes remote_attrs:
+            *Default: None* - attributes of remotepath if already known (e.g.
+            from listdir_attr), to save a round trip when preserving mtime
 
         :returns: None
 
@@ -289,12 +317,22 @@ class SftpConnector():
             localpath = os.path.split(remotepath)[1]
 
         self._sftp_connect()
-        if preserve_mtime:
-            sftpattrs = self._sftp.stat(remotepath)
+        if preserve_mtime and remote_attrs is None:
+            remote_attrs = self._sftp.stat(remotepath)
 
-        self._sftp.get(remotepath, localpath, callback=callback)
-        if preserve_mtime:
-            os.utime(localpath, (sftpattrs.st_atime, sftpattrs.st_mtime))
+        local_dir, local_name = os.path.split(localpath)
+        # Hidden and not ending in the data file extension, so the reader never
+        # picks up a partial download.
+        tmp_path = os.path.join(local_dir, "." + local_name + ".part")
+        try:
+            self._sftp.get(remotepath, tmp_path, callback=callback)
+            if preserve_mtime:
+                os.utime(tmp_path, (remote_attrs.st_atime, remote_attrs.st_mtime))
+            os.replace(tmp_path, localpath)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
 
     def get_d(self, remotedir, localdir, preserve_mtime=False):
         """get the contents of remotedir and write to locadir. (non-recursive)

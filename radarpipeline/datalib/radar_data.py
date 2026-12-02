@@ -133,7 +133,7 @@ class RadarData(Data):
         if combined_df is None:
             combined_df = utils.combine_pyspark_dfs(data_list)
             if self.df_type == "pandas":
-                combined_df = combined_df.toPandas()
+                combined_df = utils.spark_to_pandas(combined_df)
             # Spark frames are kept lazy and not persisted: persisting only pays
             # off when a variable feeds several actions, and costs time otherwise.
             self._combined_cache[var] = combined_df

@@ -1,6 +1,7 @@
 from radarpipeline.datalib import RadarVariableData, RadarUserData, RadarData
 import unittest
 import os
+import time
 import pandas as pd
 import pyspark.sql.functions as f
 from pyspark.sql.types import TimestampType
@@ -94,3 +95,54 @@ class TestRadarData(PySparkTestCase):
         self.assertIs(first, second)
         radar_data.clear_cache()
         self.assertEqual(radar_data._combined_cache, {})
+
+
+class TestRadarDataTimestampsInUTC(PySparkTestCase):
+    """
+    Timestamps handed to pandas must be UTC wall-clock times whether or not the
+    Arrow conversion is used and whatever the machine's local timezone is.
+    Without Arrow, PySpark converts timestamps through Python's local timezone,
+    which loses information in the repeated hour when clocks go back.
+    """
+
+    # 2019-10-27 01:00 UTC is when the UK went from BST back to GMT, so both of
+    # these instants are 01:30 local time in Europe/London.
+    UTC_TIMES = ["2019-10-27 00:30:00.123", "2019-10-27 01:30:00.456"]
+
+    def setUp(self):
+        self._old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/London"
+        time.tzset()
+        self._old_arrow = self.spark.conf.get(
+            "spark.sql.execution.arrow.pyspark.enabled")
+
+    def tearDown(self):
+        if self._old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = self._old_tz
+        time.tzset()
+        self.spark.conf.set("spark.sql.execution.arrow.pyspark.enabled",
+                            self._old_arrow)
+
+    def _combined_times(self, arrow_enabled):
+        self.spark.conf.set("spark.sql.execution.arrow.pyspark.enabled",
+                            str(arrow_enabled).lower())
+        # Timestamp literals are read in the session timezone, which is UTC.
+        df = self.spark.sql(
+            "SELECT 'u1' AS `key.userId`, TIMESTAMP '{}' AS `value.time` "
+            "UNION ALL "
+            "SELECT 'u1', TIMESTAMP '{}'".format(*self.UTC_TIMES))
+        radar_data = RadarData({"u1": RadarUserData(
+            {"var": RadarVariableData(df)})})
+        return radar_data.get_combined_data_by_variable("var")["value.time"]
+
+    def test_timestamps_are_utc_with_and_without_arrow(self):
+        expected = pd.to_datetime(pd.Series(self.UTC_TIMES, name="value.time"))
+        for arrow_enabled in (True, False):
+            with self.subTest(arrow_enabled=arrow_enabled):
+                actual = self._combined_times(arrow_enabled)
+                self.assertIsNone(actual.dt.tz)
+                pd.testing.assert_series_equal(
+                    actual.sort_values().reset_index(drop=True),
+                    expected, check_dtype=False)
