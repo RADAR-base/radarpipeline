@@ -290,12 +290,14 @@ class SparkCSVDataReader(DataReader):
             logger.info(f"Reading data for user: {uid}")
             variable_data_dict = {}
             for dirname in self.required_data:
-                if dirname not in os.listdir(os.path.join(source_path, uid)):
-                    continue
-                logger.info(f"Reading data for variable: {dirname}")
+                # Variables may be nested (e.g. questionnaire_response/8PMSurvey),
+                # so check the full path rather than the user's top-level listing.
                 absolute_dirname = os.path.abspath(
                     os.path.join(source_path, uid, dirname)
                 )
+                if not os.path.isdir(absolute_dirname):
+                    continue
+                logger.info(f"Reading data for variable: {dirname}")
                 data_files = [
                     os.path.join(absolute_dirname, f)
                     for f in os.listdir(absolute_dirname)
@@ -305,7 +307,10 @@ class SparkCSVDataReader(DataReader):
                     continue
                 schema = None
                 schema_dir = absolute_dirname
-                schema_dir_base = self.schema_reader.get_schema_dir_base(schema_dir)
+                # Use the variable path, not the directory basename, so a nested
+                # variable resolves to its top-level schema file
+                # (schema-questionnaire_response.json).
+                schema_dir_base = dirname
                 if self.schema_reader.is_schema_present(schema_dir, schema_dir_base):
                     logger.info("Schema found")
                     schema = self.schema_reader.get_schema(schema_dir, schema_dir_base)
